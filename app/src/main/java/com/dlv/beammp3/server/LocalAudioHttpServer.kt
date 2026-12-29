@@ -15,9 +15,13 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -27,10 +31,17 @@ import java.util.concurrent.atomic.AtomicBoolean
  * from the phone's Wi-Fi IP address. This server exposes tokenized endpoints per session:
  *   - GET/HEAD /s/<token>/audio/<trackId>.mp3   -> audio stream with byte-range seeking
  *   - GET/HEAD /s/<token>/artwork/<trackId>.jpg -> optional album artwork image
+ *
+ * Security hardening:
+ *   - Binds only to the specified local Wi-Fi address (never 0.0.0.0).
+ *   - Optionally restricts connections to the connected Chromecast's IP address.
+ *   - Caps concurrent connections, header count, total header size, and header read duration.
+ *   - Immediately closes active client sockets on stop().
  */
 class LocalAudioHttpServer(
     private val audioResolver: (trackId: String) -> StreamResource?,
-    private val artworkResolver: (trackId: String) -> StreamResource? = { null }
+    private val artworkResolver: (trackId: String) -> StreamResource? = { null },
+    private val headerReadDeadlineMs: Long = HEADER_READ_DEADLINE_MS
 ) {
 
     data class StreamResource(
@@ -41,6 +52,8 @@ class LocalAudioHttpServer(
 
     private val running = AtomicBoolean(false)
     private val secureRandom = SecureRandom()
+    private val activeClients = ConcurrentHashMap.newKeySet<Socket>()
+
     @Volatile
     private var serverSocket: ServerSocket? = null
     @Volatile
@@ -48,11 +61,18 @@ class LocalAudioHttpServer(
     @Volatile
     private var workerPool: ExecutorService? = null
     @Volatile
+    private var boundAddress: String = ""
+    @Volatile
+    private var allowedClientAddress: InetAddress? = null
+    @Volatile
     var sessionToken: String = ""
         private set
 
     val port: Int
         get() = serverSocket?.localPort ?: -1
+
+    val boundHostAddress: String?
+        get() = serverSocket?.inetAddress?.hostAddress
 
     val isRunning: Boolean
         get() = running.get() && serverSocket?.isClosed == false
@@ -63,41 +83,72 @@ class LocalAudioHttpServer(
         "/s/$sessionToken/artwork/$trackId.$extension"
 
     @Synchronized
-    fun start(requestedPort: Int = 0): Int {
-        if (isRunning) return port
+    fun start(
+        bindAddress: String = "127.0.0.1",
+        requestedPort: Int = 0,
+        allowedClient: InetAddress? = null
+    ): Int {
+        if (isRunning) {
+            if (boundAddress == bindAddress && allowedClientAddress == allowedClient) {
+                return port
+            }
+            stop()
+        }
 
         sessionToken = generateToken()
+        boundAddress = bindAddress
+        allowedClientAddress = allowedClient
+
         val socket = ServerSocket().apply {
             reuseAddress = true
-            bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), requestedPort), 16)
+            bind(InetSocketAddress(InetAddress.getByName(bindAddress), requestedPort), 16)
         }
         serverSocket = socket
 
-        val pool = Executors.newCachedThreadPool { r ->
+        val threadFactory = ThreadFactory { r ->
             Thread(r, "CastHttpWorker").apply { isDaemon = true }
         }
+        val pool = ThreadPoolExecutor(
+            2,
+            MAX_CONCURRENT_CONNECTIONS,
+            30L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+            threadFactory
+        )
         workerPool = pool
         running.set(true)
 
         val thread = Thread({
-            while (running.get() && !socket.isClosed) {
-                try {
-                    val client = socket.accept()
+            try {
+                while (running.get() && !socket.isClosed) {
                     try {
-                        pool.execute { handleClient(client) }
-                    } catch (_: RejectedExecutionException) {
-                        // stop() shut down workerPool concurrently with accept().
-                        try {
-                            client.close()
-                        } catch (_: IOException) {
+                        val client = socket.accept()
+                        val expectedPeer = allowedClientAddress
+                        if (expectedPeer != null && client.inetAddress != expectedPeer) {
+                            closeQuietly(client)
+                            continue
                         }
+                        try {
+                            pool.execute { handleClient(client) }
+                        } catch (_: RejectedExecutionException) {
+                            closeQuietly(client)
+                            if (!running.get()) break
+                        }
+                    } catch (_: SocketException) {
+                        // Expected when stop() closes the ServerSocket or Wi-Fi drops.
                         break
+                    } catch (_: IOException) {
+                        if (!running.get()) break
                     }
-                } catch (_: SocketException) {
-                    // Expected when stop() closes the ServerSocket.
-                    break
-                } catch (_: IOException) {
-                    if (!running.get()) break
+                }
+            } finally {
+                // Ensure abnormal exit (e.g. Wi-Fi drop tearing down the interface) marks
+                // the server stopped so the next start() rebinds cleanly on reconnect.
+                synchronized(this@LocalAudioHttpServer) {
+                    if (serverSocket === socket) {
+                        stop()
+                    }
                 }
             }
         }, "CastHttpAccept").apply { isDaemon = true }
@@ -111,73 +162,101 @@ class LocalAudioHttpServer(
     fun stop() {
         running.set(false)
         sessionToken = ""
+        boundAddress = ""
+        allowedClientAddress = null
         try {
             serverSocket?.close()
         } catch (_: IOException) {
             // Ignore close errors.
         }
         serverSocket = null
+
+        // Cut off any active client transfers immediately.
+        for (client in activeClients) {
+            closeQuietly(client)
+        }
+        activeClients.clear()
+
         workerPool?.shutdownNow()
         workerPool = null
         acceptThread = null
     }
 
     private fun handleClient(socket: Socket) {
-        socket.use { client ->
-            try {
-                client.soTimeout = 15_000
-                val input = BufferedInputStream(client.getInputStream())
-                val output = BufferedOutputStream(client.getOutputStream(), BUFFER_SIZE)
+        activeClients.add(socket)
+        try {
+            socket.use { client ->
+                try {
+                    client.soTimeout = SOCKET_READ_TIMEOUT_MS
+                    client.tcpNoDelay = true
+                    val input = BufferedInputStream(client.getInputStream())
+                    val output = BufferedOutputStream(client.getOutputStream(), BUFFER_SIZE)
 
-                val requestLine = readAsciiLine(input) ?: return
-                val parts = requestLine.split(' ')
-                if (parts.size < 2) {
-                    sendSimpleResponse(output, 400, "Bad Request")
-                    return
-                }
-
-                val method = parts[0].uppercase(Locale.US)
-                val rawPath = parts[1].substringBefore('?')
-
-                val headers = mutableMapOf<String, String>()
-                while (true) {
-                    val line = readAsciiLine(input) ?: break
-                    if (line.isEmpty()) break
-                    val colonIndex = line.indexOf(':')
-                    if (colonIndex > 0) {
-                        val name = line.substring(0, colonIndex).trim().lowercase(Locale.US)
-                        val value = line.substring(colonIndex + 1).trim()
-                        headers[name] = value
+                    val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(headerReadDeadlineMs)
+                    val requestLine = readAsciiLine(input, deadlineNanos) ?: return
+                    if (requestLine.length >= MAX_HEADER_LINE_LENGTH) {
+                        sendSimpleResponse(output, 431, "Request Header Fields Too Large")
+                        return
                     }
-                }
+                    val parts = requestLine.split(' ')
+                    if (parts.size < 2) {
+                        sendSimpleResponse(output, 400, "Bad Request")
+                        return
+                    }
 
-                if (method == "OPTIONS") {
-                    sendCorsPreflight(output)
-                    return
-                }
+                    val method = parts[0].uppercase(Locale.US)
+                    val rawPath = parts[1].substringBefore('?')
 
-                if (method != "GET" && method != "HEAD") {
-                    sendSimpleResponse(output, 405, "Method Not Allowed")
-                    return
-                }
+                    val headers = mutableMapOf<String, String>()
+                    var headerCount = 0
+                    var totalHeaderBytes = requestLine.length
+                    while (true) {
+                        val line = readAsciiLine(input, deadlineNanos) ?: break
+                        if (line.isEmpty()) break
+                        headerCount++
+                        totalHeaderBytes += line.length
+                        if (headerCount > MAX_HEADERS || totalHeaderBytes > MAX_TOTAL_HEADER_BYTES) {
+                            sendSimpleResponse(output, 431, "Request Header Fields Too Large")
+                            return
+                        }
+                        val colonIndex = line.indexOf(':')
+                        if (colonIndex > 0) {
+                            val name = line.substring(0, colonIndex).trim().lowercase(Locale.US)
+                            val value = line.substring(colonIndex + 1).trim()
+                            headers[name] = value
+                        }
+                    }
 
-                val resource = resolveResource(rawPath)
-                if (resource == null) {
-                    sendSimpleResponse(output, 404, "Not Found")
-                    return
-                }
+                    if (method == "OPTIONS") {
+                        sendCorsPreflight(output)
+                        return
+                    }
 
-                serveResource(
-                    output = output,
-                    resource = resource,
-                    rangeHeader = headers["range"],
-                    headOnly = (method == "HEAD")
-                )
-            } catch (_: IOException) {
-                // Chromecast frequently aborts connections on seek/skip; ignore cleanly.
-            } catch (_: Exception) {
-                // Prevent unexpected runtime exceptions from crashing worker threads.
+                    if (method != "GET" && method != "HEAD") {
+                        sendSimpleResponse(output, 405, "Method Not Allowed")
+                        return
+                    }
+
+                    val resource = resolveResource(rawPath)
+                    if (resource == null) {
+                        sendSimpleResponse(output, 404, "Not Found")
+                        return
+                    }
+
+                    serveResource(
+                        output = output,
+                        resource = resource,
+                        rangeHeader = headers["range"],
+                        headOnly = (method == "HEAD")
+                    )
+                } catch (_: IOException) {
+                    // Chromecast frequently aborts connections on seek/skip; ignore cleanly.
+                } catch (_: Exception) {
+                    // Prevent unexpected runtime exceptions from crashing worker threads.
+                }
             }
+        } finally {
+            activeClients.remove(socket)
         }
     }
 
@@ -228,6 +307,7 @@ class LocalAudioHttpServer(
         rangeHeader: String?,
         headOnly: Boolean
     ) {
+        val safeMimeType = sanitizeHeaderValue(resource.mimeType).ifBlank { "application/octet-stream" }
         val totalLength = resource.contentLength
 
         // If length is unknown, stream full response without range framing.
@@ -244,13 +324,14 @@ class LocalAudioHttpServer(
             }
             val headerBlock = buildString {
                 append("HTTP/1.1 200 OK\r\n")
-                append("Content-Type: ${resource.mimeType}\r\n")
+                append("Content-Type: $safeMimeType\r\n")
                 append("Accept-Ranges: none\r\n")
                 appendCorsHeaders()
                 append("Connection: close\r\n\r\n")
             }
             try {
                 output.write(headerBlock.toByteArray(StandardCharsets.US_ASCII))
+                output.flush()
                 stream?.use { it.copyTo(output, BUFFER_SIZE) }
                 output.flush()
             } finally {
@@ -303,7 +384,7 @@ class LocalAudioHttpServer(
             } else {
                 append("HTTP/1.1 200 OK\r\n")
             }
-            append("Content-Type: ${resource.mimeType}\r\n")
+            append("Content-Type: $safeMimeType\r\n")
             append("Accept-Ranges: bytes\r\n")
             append("Content-Length: $contentLength\r\n")
             appendCorsHeaders()
@@ -311,6 +392,7 @@ class LocalAudioHttpServer(
         }
         try {
             output.write(headerBlock.toByteArray(StandardCharsets.US_ASCII))
+            output.flush()
             stream?.use { copyRange(it, output, contentLength) }
             output.flush()
         } finally {
@@ -352,6 +434,10 @@ class LocalAudioHttpServer(
         append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
     }
 
+    private fun sanitizeHeaderValue(value: String): String {
+        return value.replace("\r", "").replace("\n", "").trim()
+    }
+
     private fun seekStream(input: InputStream, offset: Long) {
         if (offset <= 0L) return
         var remaining = offset
@@ -371,7 +457,7 @@ class LocalAudioHttpServer(
     private fun copyRange(input: InputStream, output: OutputStream, bytesToCopy: Long) {
         val buffer = ByteArray(BUFFER_SIZE)
         var remaining = bytesToCopy
-        while (remaining > 0L) {
+        while (remaining > 0L && running.get()) {
             val chunk = minOf(remaining, buffer.size.toLong()).toInt()
             val read = input.read(buffer, 0, chunk)
             if (read < 0) break
@@ -380,9 +466,12 @@ class LocalAudioHttpServer(
         }
     }
 
-    private fun readAsciiLine(input: InputStream): String? {
+    private fun readAsciiLine(input: InputStream, deadlineNanos: Long): String? {
         val sb = StringBuilder(128)
         while (true) {
+            if (System.nanoTime() > deadlineNanos) {
+                throw IOException("Header read deadline exceeded")
+            }
             val ch = input.read()
             if (ch == -1) {
                 return if (sb.isEmpty()) null else sb.toString()
@@ -393,15 +482,28 @@ class LocalAudioHttpServer(
                 }
                 return sb.toString()
             }
-            if (sb.length < MAX_HEADER_LINE_LENGTH) {
-                sb.append(ch.toChar())
+            if (sb.length >= MAX_HEADER_LINE_LENGTH) {
+                throw IOException("Header line exceeds maximum length")
             }
+            sb.append(ch.toChar())
+        }
+    }
+
+    private fun closeQuietly(socket: Socket) {
+        try {
+            socket.close()
+        } catch (_: IOException) {
         }
     }
 
     companion object {
         private const val BUFFER_SIZE = 64 * 1024
         private const val MAX_HEADER_LINE_LENGTH = 4096
+        private const val MAX_HEADERS = 64
+        private const val MAX_TOTAL_HEADER_BYTES = 16 * 1024
+        private const val MAX_CONCURRENT_CONNECTIONS = 8
+        private const val SOCKET_READ_TIMEOUT_MS = 10_000
+        private const val HEADER_READ_DEADLINE_MS = 5_000L
 
         internal fun parseRangeHeader(header: String, totalLength: Long): LongRange? {
             if (totalLength <= 0L) return null

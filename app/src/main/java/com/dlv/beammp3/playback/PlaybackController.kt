@@ -35,6 +35,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,8 +43,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayInputStream
+import java.net.Inet4Address
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -94,6 +96,8 @@ class PlaybackController(private val appContext: Context) {
     private var castLoadJob: Job? = null
 
     private val castLoadGeneration = AtomicLong(0L)
+    @Volatile
+    private var activeCastTrackId: String? = null
     private var activeCastContentUrl: String? = null
     private var lastHandledFinishGeneration = -1L
     private var hasSeenCastPlayingForGeneration = false
@@ -106,6 +110,7 @@ class PlaybackController(private val appContext: Context) {
 
     private val queue = PlaybackQueue()
     private var lastLocalVolumeChangeMs = 0L
+    private var lastCastStatusPollMs = 0L
     private var volumeResyncRunnable: Runnable? = null
 
     private val castVolumeListener = object : Cast.Listener() {
@@ -462,6 +467,7 @@ class PlaybackController(private val appContext: Context) {
         castLoadGeneration.incrementAndGet()
         castLoadJob?.cancel()
         castLoadJob = null
+        activeCastTrackId = null
         activeCastContentUrl = null
         stopProgressTicker()
         releaseLocalPlayer()
@@ -606,8 +612,9 @@ class PlaybackController(private val appContext: Context) {
             return
         }
 
+        val castPeerIpv4 = castSession?.castDevice?.inetAddress as? Inet4Address
         val serverPort = try {
-            httpServer.start()
+            httpServer.start(bindAddress = ipAddress, allowedClient = castPeerIpv4)
         } catch (ex: Exception) {
             Log.e(TAG, "Failed to start local HTTP server", ex)
             failPlayback("Could not start local streaming server: ${ex.localizedMessage}")
@@ -616,13 +623,19 @@ class PlaybackController(private val appContext: Context) {
 
         val generation = castLoadGeneration.incrementAndGet()
         hasSeenCastPlayingForGeneration = false
+        activeCastTrackId = track.id
         val audioUrl = "http://$ipAddress:$serverPort${httpServer.audioPath(track.id)}?g=$generation"
         activeCastContentUrl = audioUrl
 
         castLoadJob?.cancel()
         castLoadJob = scope.launch {
-            val artworkBytes = withContext(Dispatchers.IO) {
-                loadArtworkBytes(track)
+            val artworkBytes = artworkCache.get(track.id) ?: run {
+                val loadDeferred = scope.async(Dispatchers.IO) {
+                    loadArtworkBytes(track)
+                }
+                withTimeoutOrNull(ARTWORK_LOAD_TIMEOUT_MS) {
+                    loadDeferred.await()
+                }
             }
             if (castLoadGeneration.get() != generation || !_state.value.isCasting) {
                 return@launch
@@ -665,7 +678,11 @@ class PlaybackController(private val appContext: Context) {
 
             activeRemote.load(request).setResultCallback { result ->
                 if (castLoadGeneration.get() != generation) return@setResultCallback
-                if (!result.status.isSuccess) {
+                if (result.status.isSuccess) {
+                    if (autoplay) {
+                        hasSeenCastPlayingForGeneration = true
+                    }
+                } else {
                     failPlayback(
                         "Chromecast couldn't load \"${track.title}\". Ensure both devices are on the same Wi-Fi without client isolation."
                     )
@@ -724,6 +741,7 @@ class PlaybackController(private val appContext: Context) {
             val reportedUrl = remote?.mediaStatus?.mediaInfo?.contentId ?: remote?.mediaInfo?.contentId
             val isOurStream = activeCastContentUrl != null && reportedUrl == activeCastContentUrl
             if (isOurStream &&
+                httpServer.isRunning &&
                 (remoteState == MediaStatus.PLAYER_STATE_PLAYING ||
                     remoteState == MediaStatus.PLAYER_STATE_PAUSED ||
                     remoteState == MediaStatus.PLAYER_STATE_BUFFERING ||
@@ -763,6 +781,7 @@ class PlaybackController(private val appContext: Context) {
         castLoadGeneration.incrementAndGet()
         castLoadJob?.cancel()
         castLoadJob = null
+        activeCastTrackId = null
         activeCastContentUrl = null
         castSession?.remoteMediaClient?.unregisterCallback(remoteMediaCallback)
         castSession?.removeCastListener(castVolumeListener)
@@ -787,7 +806,28 @@ class PlaybackController(private val appContext: Context) {
             return
         }
         val remote = castSession?.remoteMediaClient ?: return
-        val status = remote.mediaStatus ?: return
+        val status = remote.mediaStatus
+        if (status == null) {
+            val currentGen = castLoadGeneration.get()
+            val cur = _state.value
+            if (hasSeenCastPlayingForGeneration &&
+                lastHandledFinishGeneration != currentGen &&
+                cur.durationMs > 0L &&
+                cur.positionMs >= cur.durationMs - 2_000L
+            ) {
+                lastHandledFinishGeneration = currentGen
+                val nextTrack = resolveNextTrack(fromCompletion = true)
+                if (nextTrack != null) {
+                    playTrack(nextTrack, 0L)
+                } else {
+                    stopProgressTicker()
+                    _state.update { it.copy(isPlaying = false, isBuffering = false, positionMs = 0L) }
+                    PlaybackService.updateIfRunning(appContext)
+                }
+                return
+            }
+            return
+        }
         val expectedUrl = activeCastContentUrl
         val reportedUrl = status.mediaInfo?.contentId ?: remote.mediaInfo?.contentId
         if (expectedUrl != null && reportedUrl != null && reportedUrl != expectedUrl) {
@@ -796,6 +836,23 @@ class PlaybackController(private val appContext: Context) {
         }
 
         val playerState = status.playerState
+        val currentGen = castLoadGeneration.get()
+
+        // Handle normal track completion BEFORE releasing wake/Wi-Fi locks so auto-advance
+        // stays awake and starts loading immediately.
+        if (playerState == MediaStatus.PLAYER_STATE_IDLE &&
+            status.idleReason == MediaStatus.IDLE_REASON_FINISHED &&
+            hasSeenCastPlayingForGeneration &&
+            lastHandledFinishGeneration != currentGen
+        ) {
+            lastHandledFinishGeneration = currentGen
+            val nextTrack = resolveNextTrack(fromCompletion = true)
+            if (nextTrack != null) {
+                playTrack(nextTrack, 0L)
+                return
+            }
+        }
+
         val duration = remote.streamDuration.takeIf { it > 0L } ?: _state.value.durationMs
         val position = remote.approximateStreamPosition.coerceAtLeast(0L)
 
@@ -839,22 +896,10 @@ class PlaybackController(private val appContext: Context) {
         } else {
             PlaybackService.updateIfRunning(appContext)
         }
-
-        val currentGen = castLoadGeneration.get()
-        if (playerState == MediaStatus.PLAYER_STATE_IDLE &&
-            status.idleReason == MediaStatus.IDLE_REASON_FINISHED &&
-            hasSeenCastPlayingForGeneration &&
-            lastHandledFinishGeneration != currentGen
-        ) {
-            lastHandledFinishGeneration = currentGen
-            val nextTrack = resolveNextTrack(fromCompletion = true)
-            if (nextTrack != null) {
-                playTrack(nextTrack, 0L)
-            }
-        }
     }
 
     private fun resolveAudioStream(trackId: String): LocalAudioHttpServer.StreamResource? {
+        if (trackId != activeCastTrackId) return null
         val track = tracksById[trackId] ?: return null
         val contentLength = resolveContentLength(track)
         return LocalAudioHttpServer.StreamResource(
@@ -868,6 +913,7 @@ class PlaybackController(private val appContext: Context) {
     }
 
     private fun resolveArtworkStream(trackId: String): LocalAudioHttpServer.StreamResource? {
+        if (trackId != activeCastTrackId) return null
         val track = tracksById[trackId] ?: return null
         val bytes = loadArtworkBytes(track) ?: return null
         return LocalAudioHttpServer.StreamResource(
@@ -984,6 +1030,19 @@ class PlaybackController(private val appContext: Context) {
 
                 if (updatedPosition != null && updatedPosition >= 0L) {
                     _state.update { it.copy(positionMs = updatedPosition) }
+                    // If Chromecast reached the end of the track without pushing an IDLE update,
+                    // actively poll status so auto-advance isn't delayed or missed.
+                    if (current.isCasting &&
+                        current.isPlaying &&
+                        current.durationMs > 0L &&
+                        updatedPosition >= current.durationMs
+                    ) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastCastStatusPollMs >= CAST_END_POLL_INTERVAL_MS) {
+                            lastCastStatusPollMs = now
+                            castSession?.remoteMediaClient?.requestStatus()
+                        }
+                    }
                 }
                 delay(500L)
             }
@@ -1071,5 +1130,7 @@ class PlaybackController(private val appContext: Context) {
         private const val TAG = "PlaybackController"
         private const val MAX_ARTWORK_CACHE_BYTES = 8 * 1024 * 1024
         private const val VOLUME_SYNC_DEBOUNCE_MS = 750L
+        private const val ARTWORK_LOAD_TIMEOUT_MS = 200L
+        private const val CAST_END_POLL_INTERVAL_MS = 2_000L
     }
 }
