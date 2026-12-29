@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BeamMP3</string>
+    <string name="track_count_single">1 track</string>
+    <string name="track_count_plural">%1$d tracks</string>
+    <string name="cast_button">Cast</string>
+    <string name="pick_mp3_file">Open MP3 file</string>
+    <string name="refresh_library">Refresh library</string>
+    <string name="search_hint">Search MP3s by title or artist…</string>
+    <string name="no_track_selected">Select an MP3 to play</string>
+    <string name="tap_cast_hint">Tap the Cast icon above to stream to Chromecast</string>
+    <string name="unknown_artist">Unknown artist</string>
+    <string name="unknown_album">Unknown album</string>
+    <string name="casting_to_format">Casting to %1$s</string>
+    <string name="chromecast_default_name">Chromecast</string>
+    <string name="ready_to_play">Ready to play</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="next">Next</string>
+    <string name="previous">Previous</string>
+    <string name="stop">Stop</string>
+    <string name="grant_permission">Allow Audio Access</string>
+    <string name="empty_permission_needed">Allow audio access to list MP3 files on your phone, or open an MP3 file directly.</string>
+    <string name="empty_no_mp3s">No MP3 files found in your library. Copy MP3s to your Music/Downloads folder or open a file directly.</string>
+    <string name="empty_no_search_results">No MP3 files match your search.</string>
+    <string name="notification_channel_name">MP3 Playback &amp; Casting</string>
+    <string name="notification_channel_desc">Keeps MP3 playback and Chromecast streaming active in the background.</string>
+</resources>

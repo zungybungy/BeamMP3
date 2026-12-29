@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_primary">#4F46E5</color>
+    <color name="brand_on_primary">#FFFFFF</color>
+    <color name="brand_primary_container">#E0E7FF</color>
+    <color name="brand_on_primary_container">#1E1B4B</color>
+    <color name="brand_accent">#06B6D4</color>
+    <color name="cast_banner_bg">#EEF2FF</color>
+    <color name="cast_banner_fg">#3730A3</color>
+    <color name="cast_banner_stroke">#C7D2FE</color>
+    <color name="surface_bg">#F5F7FB</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="player_dock_bg">#FFFFFF</color>
+    <color name="search_bg">#EAEFF7</color>
+    <color name="search_stroke">#DCE3EE</color>
+    <color name="artwork_bg">#E8ECF6</color>
+    <color name="artwork_tint">#4F46E5</color>
+    <color name="text_primary">#111827</color>
+    <color name="text_secondary">#6B7280</color>
+    <color name="active_row_bg">#E9EDFF</color>
+    <color name="divider">#E5E7EB</color>
+    <color name="seekbar_track">#DDE3EE</color>
+</resources>
