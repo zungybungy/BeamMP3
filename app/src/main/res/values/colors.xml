@@ -2,22 +2,41 @@
 <resources>
     <color name="brand_primary">#4F46E5</color>
     <color name="brand_on_primary">#FFFFFF</color>
-    <color name="brand_primary_container">#E0E7FF</color>
+    <color name="brand_primary_container">#DCE4FF</color>
     <color name="brand_on_primary_container">#1E1B4B</color>
     <color name="brand_accent">#06B6D4</color>
-    <color name="cast_banner_bg">#EEF2FF</color>
-    <color name="cast_banner_fg">#3730A3</color>
-    <color name="cast_banner_stroke">#C7D2FE</color>
-    <color name="surface_bg">#F5F7FB</color>
-    <color name="card_bg">#FFFFFF</color>
-    <color name="player_dock_bg">#FFFFFF</color>
-    <color name="search_bg">#EAEFF7</color>
-    <color name="search_stroke">#DCE3EE</color>
-    <color name="artwork_bg">#E8ECF6</color>
+
+    <color name="surface_bg">#EBF0FA</color>
+    <color name="surface_bg_top">#EEF2FF</color>
+    <color name="surface_bg_mid">#E6EEF9</color>
+    <color name="surface_bg_bottom">#F2F6FC</color>
+
+    <color name="orb_primary">#446366F1</color>
+    <color name="orb_secondary">#3A06B6D4</color>
+    <color name="orb_tertiary">#2EE879F9</color>
+
+    <color name="glass_surface">#B8FFFFFF</color>
+    <color name="glass_surface_bottom">#88FFFFFF</color>
+    <color name="glass_dock_top">#D9FFFFFF</color>
+    <color name="glass_dock_bottom">#B0F4F7FF</color>
+    <color name="glass_border">#CCFFFFFF</color>
+    <color name="glass_border_strong">#EEFFFFFF</color>
+    <color name="glass_btn_fill">#99FFFFFF</color>
+    <color name="glass_ripple">#224F46E5</color>
+
+    <color name="cast_banner_bg">#B8E0E7FF</color>
+    <color name="cast_banner_fg">#312E81</color>
+    <color name="cast_banner_stroke">#CCFFFFFF</color>
+
+    <color name="search_bg">#A8FFFFFF</color>
+    <color name="search_stroke">#3D4F46E5</color>
+    <color name="outlined_btn_stroke">#554F46E5</color>
+    <color name="artwork_bg">#B8E8EEFC</color>
     <color name="artwork_tint">#4F46E5</color>
-    <color name="text_primary">#111827</color>
-    <color name="text_secondary">#6B7280</color>
-    <color name="active_row_bg">#E9EDFF</color>
-    <color name="divider">#E5E7EB</color>
-    <color name="seekbar_track">#DDE3EE</color>
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#52607A</color>
+    <color name="active_row_bg">#B8E0E7FF</color>
+    <color name="active_row_bg_bottom">#88DBEAFE</color>
+    <color name="active_row_stroke">#D8FFFFFF</color>
+    <color name="seekbar_track">#334F46E5</color>
 </resources>

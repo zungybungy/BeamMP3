@@ -2,7 +2,10 @@
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
     android:shape="oval">
     <size
-        android:width="14dp"
-        android:height="14dp" />
+        android:width="15dp"
+        android:height="15dp" />
     <solid android:color="@color/brand_primary" />
+    <stroke
+        android:width="2dp"
+        android:color="#EEFFFFFF" />
 </shape>

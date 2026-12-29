@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -102,6 +104,12 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = !isNight
             isAppearanceLightNavigationBars = !isNight
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            binding.ambientOrbs.setRenderEffect(
+                RenderEffect.createBlurEffect(96f, 96f, Shader.TileMode.CLAMP)
+            )
         }
 
         setSupportActionBar(binding.toolbar)

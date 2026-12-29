@@ -106,17 +106,14 @@ class PlaybackController(private val appContext: Context) {
 
     private val queue = PlaybackQueue()
     private var lastLocalVolumeChangeMs = 0L
+    private var volumeResyncRunnable: Runnable? = null
 
     private val castVolumeListener = object : Cast.Listener() {
         override fun onVolumeChanged() {
             if (SystemClock.elapsedRealtime() - lastLocalVolumeChangeMs < VOLUME_SYNC_DEBOUNCE_MS) {
                 return
             }
-            val vol = castSession?.volume ?: return
-            if (vol in 0.0..1.0) {
-                _state.update { it.copy(castVolume = vol) }
-                PlaybackService.updateIfRunning(appContext)
-            }
+            syncCastVolumeFromSession()
         }
     }
 
@@ -326,8 +323,31 @@ class PlaybackController(private val appContext: Context) {
             session.setVolume(clamped)
             _state.update { it.copy(castVolume = clamped) }
             PlaybackService.updateIfRunning(appContext)
+            scheduleVolumeResync()
         } catch (ex: Exception) {
             Log.w(TAG, "Failed to set Chromecast volume: ${ex.message}")
+        }
+    }
+
+    private fun scheduleVolumeResync() {
+        volumeResyncRunnable?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            volumeResyncRunnable = null
+            syncCastVolumeFromSession()
+        }
+        volumeResyncRunnable = runnable
+        mainHandler.postDelayed(runnable, VOLUME_SYNC_DEBOUNCE_MS + 100L)
+    }
+
+    private fun syncCastVolumeFromSession() {
+        val vol = try {
+            castSession?.volume
+        } catch (_: Exception) {
+            null
+        } ?: return
+        if (vol in 0.0..1.0 && vol != _state.value.castVolume) {
+            _state.update { it.copy(castVolume = vol) }
+            PlaybackService.updateIfRunning(appContext)
         }
     }
 
@@ -738,6 +758,8 @@ class PlaybackController(private val appContext: Context) {
         }
 
         userStoppedCast = false
+        volumeResyncRunnable?.let { mainHandler.removeCallbacks(it) }
+        volumeResyncRunnable = null
         castLoadGeneration.incrementAndGet()
         castLoadJob?.cancel()
         castLoadJob = null

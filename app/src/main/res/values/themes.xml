@@ -5,11 +5,11 @@
         <item name="colorOnPrimary">@color/brand_on_primary</item>
         <item name="colorPrimaryContainer">@color/brand_primary_container</item>
         <item name="colorOnPrimaryContainer">@color/brand_on_primary_container</item>
-        <item name="colorSurface">@color/card_bg</item>
+        <item name="colorSurface">@color/surface_bg</item>
         <item name="colorOnSurface">@color/text_primary</item>
         <item name="android:colorBackground">@color/surface_bg</item>
-        <item name="android:statusBarColor">@color/surface_bg</item>
-        <item name="android:navigationBarColor">@color/surface_bg</item>
+        <item name="android:statusBarColor">@color/surface_bg_top</item>
+        <item name="android:navigationBarColor">@color/surface_bg_bottom</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>
