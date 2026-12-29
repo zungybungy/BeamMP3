@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -19,6 +20,7 @@ import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.media.VolumeProviderCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import com.dlv.beammp3.BeamMp3Application
 import com.dlv.beammp3.MainActivity
@@ -33,6 +35,8 @@ class PlaybackService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var mediaSession: MediaSessionCompat
+    private var castVolumeProvider: VolumeProviderCompat? = null
+    private var isRemoteVolumeActive = false
     private var isForeground = false
 
     private val controller: PlaybackController
@@ -177,6 +181,48 @@ class PlaybackService : Service() {
                 )
                 .build()
         )
+
+        updateRemoteVolumeControl(state)
+    }
+
+    private fun updateRemoteVolumeControl(state: PlaybackState) {
+        if (state.isCasting) {
+            val step = Math.round(state.castVolume * CAST_VOLUME_STEPS).toInt().coerceIn(0, CAST_VOLUME_STEPS)
+            val existing = castVolumeProvider
+            if (!isRemoteVolumeActive || existing == null) {
+                val provider = object : VolumeProviderCompat(
+                    VOLUME_CONTROL_ABSOLUTE,
+                    CAST_VOLUME_STEPS,
+                    step
+                ) {
+                    override fun onSetVolumeTo(volume: Int) {
+                        val clamped = volume.coerceIn(0, CAST_VOLUME_STEPS)
+                        currentVolume = clamped
+                        this@PlaybackService.controller.setCastVolume(
+                            clamped.toDouble() / CAST_VOLUME_STEPS
+                        )
+                    }
+
+                    override fun onAdjustVolume(direction: Int) {
+                        val delta = when (direction) {
+                            AudioManager.ADJUST_RAISE -> 1.0 / CAST_VOLUME_STEPS
+                            AudioManager.ADJUST_LOWER -> -1.0 / CAST_VOLUME_STEPS
+                            else -> return
+                        }
+                        this@PlaybackService.controller.adjustCastVolume(delta)
+                    }
+                }
+                castVolumeProvider = provider
+                isRemoteVolumeActive = true
+                mediaSession.setPlaybackToRemote(provider)
+            } else if (existing.currentVolume != step) {
+                existing.currentVolume = step
+            }
+        } else if (isRemoteVolumeActive) {
+            isRemoteVolumeActive = false
+            castVolumeProvider = null
+            mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC)
+        }
     }
 
     private fun buildNotification(state: PlaybackState): Notification {
@@ -326,6 +372,7 @@ class PlaybackService : Service() {
         private const val CHANNEL_ID = "beam_mp3_playback"
         private const val NOTIFICATION_ID = 1001
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
+        private const val CAST_VOLUME_STEPS = 20
 
         private const val ACTION_UPDATE = "com.dlv.beammp3.action.UPDATE"
         private const val ACTION_PLAY_PAUSE = "com.dlv.beammp3.action.PLAY_PAUSE"

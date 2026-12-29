@@ -4,12 +4,14 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
@@ -18,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.core.widget.ImageViewCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -27,6 +30,7 @@ import com.dlv.beammp3.databinding.ActivityMainBinding
 import com.dlv.beammp3.model.AudioTrack
 import com.dlv.beammp3.playback.PlaybackController
 import com.dlv.beammp3.playback.PlaybackState
+import com.dlv.beammp3.playback.RepeatMode
 import com.dlv.beammp3.ui.AlbumArtLoader
 import com.dlv.beammp3.ui.TrackAdapter
 import com.google.android.gms.cast.framework.CastButtonFactory
@@ -89,6 +93,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -127,6 +132,21 @@ class MainActivity : AppCompatActivity() {
                 loadTracks()
             }
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (controller.state.value.isCasting) {
+            if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+            ) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    val delta = if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) 0.05 else -0.05
+                    controller.adjustCastVolume(delta)
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -187,6 +207,8 @@ class MainActivity : AppCompatActivity() {
         binding.nextButton.setOnClickListener { controller.skipNext() }
         binding.prevButton.setOnClickListener { controller.skipPrevious() }
         binding.stopButton.setOnClickListener { controller.stopPlayback() }
+        binding.shuffleButton.setOnClickListener { controller.toggleShuffle() }
+        binding.repeatButton.setOnClickListener { controller.cycleRepeatMode() }
 
         binding.seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -229,7 +251,12 @@ class MainActivity : AppCompatActivity() {
             applyFilter()
         }
 
-        // Cast banner
+        // Cast banner & hardware volume stream routing
+        volumeControlStream = if (state.isCasting) {
+            AudioManager.USE_DEFAULT_STREAM_TYPE
+        } else {
+            AudioManager.STREAM_MUSIC
+        }
         if (state.isCasting) {
             binding.castBanner.visibility = View.VISIBLE
             binding.castBannerText.text = getString(
@@ -239,6 +266,27 @@ class MainActivity : AppCompatActivity() {
         } else {
             binding.castBanner.visibility = View.GONE
         }
+
+        // Shuffle & Repeat state
+        val activeTint = ContextCompat.getColorStateList(this, R.color.brand_primary)
+        val inactiveTint = ContextCompat.getColorStateList(this, R.color.text_secondary)
+        ImageViewCompat.setImageTintList(
+            binding.shuffleButton,
+            if (state.isShuffleEnabled) activeTint else inactiveTint
+        )
+        binding.shuffleButton.contentDescription =
+            getString(if (state.isShuffleEnabled) R.string.shuffle_on else R.string.shuffle_off)
+        binding.shuffleButton.alpha = if (state.isShuffleEnabled) 1.0f else 0.7f
+
+        val (repeatIcon, repeatDesc, repeatTint) = when (state.repeatMode) {
+            RepeatMode.OFF -> Triple(R.drawable.ic_repeat, R.string.repeat_off, inactiveTint)
+            RepeatMode.ALL -> Triple(R.drawable.ic_repeat, R.string.repeat_all, activeTint)
+            RepeatMode.ONE -> Triple(R.drawable.ic_repeat_one, R.string.repeat_one, activeTint)
+        }
+        binding.repeatButton.setImageResource(repeatIcon)
+        binding.repeatButton.contentDescription = getString(repeatDesc)
+        ImageViewCompat.setImageTintList(binding.repeatButton, repeatTint)
+        binding.repeatButton.alpha = if (state.repeatMode == RepeatMode.OFF) 0.7f else 1.0f
 
         // Now playing details
         val track = state.currentTrack

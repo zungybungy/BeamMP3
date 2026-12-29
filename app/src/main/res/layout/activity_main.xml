@@ -317,6 +317,20 @@
                 android:orientation="horizontal">
 
                 <ImageButton
+                    android:id="@+id/shuffleButton"
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/shuffle_off"
+                    android:src="@drawable/ic_shuffle"
+                    app:tint="@color/text_secondary" />
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:layout_weight="1" />
+
+                <ImageButton
                     android:id="@+id/prevButton"
                     android:layout_width="48dp"
                     android:layout_height="48dp"
@@ -328,7 +342,7 @@
                 <FrameLayout
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginHorizontal="28dp">
+                    android:layout_marginHorizontal="18dp">
 
                     <com.google.android.material.floatingactionbutton.FloatingActionButton
                         android:id="@+id/playPauseButton"
@@ -359,6 +373,20 @@
                     android:contentDescription="@string/next"
                     android:src="@drawable/ic_skip_next"
                     app:tint="@color/text_primary" />
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:layout_weight="1" />
+
+                <ImageButton
+                    android:id="@+id/repeatButton"
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/repeat_off"
+                    android:src="@drawable/ic_repeat"
+                    app:tint="@color/text_secondary" />
             </LinearLayout>
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>

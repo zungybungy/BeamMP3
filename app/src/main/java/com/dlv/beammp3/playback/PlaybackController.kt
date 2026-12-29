@@ -12,6 +12,7 @@ import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
 import android.util.LruCache
@@ -19,6 +20,7 @@ import androidx.core.content.ContextCompat
 import com.dlv.beammp3.model.AudioTrack
 import com.dlv.beammp3.server.LocalAudioHttpServer
 import com.dlv.beammp3.server.NetworkUtils
+import com.google.android.gms.cast.Cast
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
@@ -55,6 +57,9 @@ data class PlaybackState(
     val durationMs: Long = 0L,
     val isCasting: Boolean = false,
     val castDeviceName: String? = null,
+    val castVolume: Double = 1.0,
+    val isShuffleEnabled: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.OFF,
     val errorMessage: String? = null
 )
 
@@ -98,6 +103,22 @@ class PlaybackController(private val appContext: Context) {
     private var audioFocusRequest: AudioFocusRequest? = null
     private var resumeOnFocusGain = false
     private var noisyReceiverRegistered = false
+
+    private val queue = PlaybackQueue()
+    private var lastLocalVolumeChangeMs = 0L
+
+    private val castVolumeListener = object : Cast.Listener() {
+        override fun onVolumeChanged() {
+            if (SystemClock.elapsedRealtime() - lastLocalVolumeChangeMs < VOLUME_SYNC_DEBOUNCE_MS) {
+                return
+            }
+            val vol = castSession?.volume ?: return
+            if (vol in 0.0..1.0) {
+                _state.update { it.copy(castVolume = vol) }
+                PlaybackService.updateIfRunning(appContext)
+            }
+        }
+    }
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -246,9 +267,15 @@ class PlaybackController(private val appContext: Context) {
         playTrack(track, 0L)
     }
 
-    fun playTrack(track: AudioTrack, startPositionMs: Long = 0L) {
+    fun playTrack(track: AudioTrack, startPositionMs: Long = 0L, recordHistory: Boolean = true) {
         userStoppedCast = false
         tracksById[track.id] = track
+        queue.onTrackStarted(
+            previousTrackId = _state.value.currentTrack?.id,
+            newTrackId = track.id,
+            recordHistory = recordHistory
+        )
+
         _state.update {
             it.copy(
                 currentTrack = track,
@@ -268,6 +295,42 @@ class PlaybackController(private val appContext: Context) {
         }
     }
 
+    fun toggleShuffle() {
+        val nextEnabled = !_state.value.isShuffleEnabled
+        queue.onShuffleToggled(nextEnabled, _state.value.currentTrack?.id)
+        _state.update { it.copy(isShuffleEnabled = nextEnabled) }
+    }
+
+    fun cycleRepeatMode() {
+        val nextMode = when (_state.value.repeatMode) {
+            RepeatMode.OFF -> RepeatMode.ALL
+            RepeatMode.ALL -> RepeatMode.ONE
+            RepeatMode.ONE -> RepeatMode.OFF
+        }
+        _state.update { it.copy(repeatMode = nextMode) }
+    }
+
+    fun adjustCastVolume(delta: Double) {
+        if (castSession == null) return
+        setCastVolume(_state.value.castVolume + delta, unmute = delta > 0.0)
+    }
+
+    fun setCastVolume(volume: Double, unmute: Boolean = volume > _state.value.castVolume) {
+        val session = castSession ?: return
+        val clamped = volume.coerceIn(0.0, 1.0)
+        try {
+            if (unmute && clamped > 0.0 && session.isMute) {
+                session.setMute(false)
+            }
+            lastLocalVolumeChangeMs = SystemClock.elapsedRealtime()
+            session.setVolume(clamped)
+            _state.update { it.copy(castVolume = clamped) }
+            PlaybackService.updateIfRunning(appContext)
+        } catch (ex: Exception) {
+            Log.w(TAG, "Failed to set Chromecast volume: ${ex.message}")
+        }
+    }
+
     fun togglePlayPause() {
         val current = _state.value
         if (current.isPlaying) {
@@ -279,7 +342,7 @@ class PlaybackController(private val appContext: Context) {
 
     fun play() {
         val current = _state.value
-        val track = current.currentTrack ?: current.tracks.firstOrNull() ?: return
+        val track = current.currentTrack ?: resolveNextTrack(fromCompletion = false) ?: return
 
         if (current.currentTrack == null) {
             playTrack(track, 0L)
@@ -336,23 +399,39 @@ class PlaybackController(private val appContext: Context) {
     }
 
     fun skipNext() {
-        val list = _state.value.tracks
-        if (list.isEmpty()) return
-        val currentIdx = list.indexOfFirst { it.id == _state.value.currentTrack?.id }
-        val nextIdx = if (currentIdx < 0 || currentIdx + 1 >= list.size) 0 else currentIdx + 1
-        playTrack(list[nextIdx], 0L)
+        val nextTrack = resolveNextTrack(fromCompletion = false) ?: return
+        playTrack(nextTrack, 0L)
     }
 
     fun skipPrevious() {
-        val list = _state.value.tracks
+        val current = _state.value
+        val list = current.tracks
         if (list.isEmpty()) return
-        if (_state.value.positionMs > 3_500L) {
+        if (current.positionMs > 3_500L) {
             seekTo(0L)
             return
         }
-        val currentIdx = list.indexOfFirst { it.id == _state.value.currentTrack?.id }
-        val prevIdx = if (currentIdx <= 0) list.lastIndex else currentIdx - 1
-        playTrack(list[prevIdx], 0L)
+        val prevId = queue.previousTrackId(
+            trackIds = list.map { it.id },
+            currentTrackId = current.currentTrack?.id,
+            isShuffleEnabled = current.isShuffleEnabled
+        ) ?: return
+        val prevTrack = list.firstOrNull { it.id == prevId } ?: return
+        playTrack(prevTrack, 0L, recordHistory = false)
+    }
+
+    private fun resolveNextTrack(fromCompletion: Boolean): AudioTrack? {
+        val current = _state.value
+        val list = current.tracks
+        if (list.isEmpty()) return null
+        val nextId = queue.nextTrackId(
+            trackIds = list.map { it.id },
+            currentTrackId = current.currentTrack?.id,
+            isShuffleEnabled = current.isShuffleEnabled,
+            repeatMode = current.repeatMode,
+            fromCompletion = fromCompletion
+        ) ?: return null
+        return list.firstOrNull { it.id == nextId }
     }
 
     fun stopPlayback() {
@@ -429,14 +508,13 @@ class PlaybackController(private val appContext: Context) {
                 setOnCompletionListener {
                     stopProgressTicker()
                     unregisterNoisyReceiver()
-                    val tracks = _state.value.tracks
-                    val idx = tracks.indexOfFirst { it.id == track.id }
-                    if (idx >= 0 && idx + 1 < tracks.size) {
-                        playTrack(tracks[idx + 1], 0L)
+                    val nextTrack = resolveNextTrack(fromCompletion = true)
+                    if (nextTrack != null) {
+                        playTrack(nextTrack, 0L)
                     } else {
                         abandonLocalAudioFocus()
                         _state.update { it.copy(isPlaying = false, positionMs = 0L) }
-                        PlaybackService.startOrUpdate(appContext)
+                        PlaybackService.updateIfRunning(appContext)
                     }
                 }
                 setOnErrorListener { _, what, extra ->
@@ -598,14 +676,22 @@ class PlaybackController(private val appContext: Context) {
         releaseLocalPlayer()
         userStoppedCast = false
         castSession?.remoteMediaClient?.unregisterCallback(remoteMediaCallback)
+        castSession?.removeCastListener(castVolumeListener)
         castSession = session
         session.remoteMediaClient?.registerCallback(remoteMediaCallback)
+        session.addCastListener(castVolumeListener)
 
         val deviceName = session.castDevice?.friendlyName ?: "Chromecast"
+        val initialVolume = try {
+            session.volume.coerceIn(0.0, 1.0)
+        } catch (_: Exception) {
+            1.0
+        }
         _state.update {
             it.copy(
                 isCasting = true,
                 castDeviceName = deviceName,
+                castVolume = initialVolume,
                 errorMessage = null
             )
         }
@@ -657,6 +743,7 @@ class PlaybackController(private val appContext: Context) {
         castLoadJob = null
         activeCastContentUrl = null
         castSession?.remoteMediaClient?.unregisterCallback(remoteMediaCallback)
+        castSession?.removeCastListener(castVolumeListener)
         castSession = null
         stopProgressTicker()
         httpServer.stop()
@@ -738,11 +825,9 @@ class PlaybackController(private val appContext: Context) {
             lastHandledFinishGeneration != currentGen
         ) {
             lastHandledFinishGeneration = currentGen
-            val currentTrack = _state.value.currentTrack
-            val list = _state.value.tracks
-            val idx = list.indexOfFirst { it.id == currentTrack?.id }
-            if (idx >= 0 && idx + 1 < list.size) {
-                playTrack(list[idx + 1], 0L)
+            val nextTrack = resolveNextTrack(fromCompletion = true)
+            if (nextTrack != null) {
+                playTrack(nextTrack, 0L)
             }
         }
     }
@@ -963,5 +1048,6 @@ class PlaybackController(private val appContext: Context) {
     companion object {
         private const val TAG = "PlaybackController"
         private const val MAX_ARTWORK_CACHE_BYTES = 8 * 1024 * 1024
+        private const val VOLUME_SYNC_DEBOUNCE_MS = 750L
     }
 }
